@@ -82,6 +82,9 @@ static GF_Err hevcdec_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool i
 		return GF_NOT_SUPPORTED;
 
 	ctx->ipid = pid;
+	/* whole access units: the reframer behind a transport stream sends NAL units
+	 * one by one, with the time on the first only */
+	gf_filter_pid_set_framing_mode(pid, GF_TRUE);
 
 	if (!ctx->opid)
 	{
