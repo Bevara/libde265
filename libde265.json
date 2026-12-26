@@ -1,6 +1,6 @@
 {
     "name": "libde265",
-    "version": "1.0.12",
+    "version": "1.0.15",
     "Format": [
         "HEVC"
     ],

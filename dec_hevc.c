@@ -27,8 +27,23 @@ typedef struct
 
 	u32 nalu_size_length;
 	u32 width, height;
+	u32 pixfmt, chroma, depth;
+	Bool colour_known; /* the source declares its colours: they pass through */
 	Bool is_playing;
 } GF_HEVCDecCtx;
+
+/* Pixel format for a chroma format (0 grey, 1 4:2:0, 2 4:2:2, 3 4:4:4) and a depth.
+ * Grey goes out as 4:2:0: a grey pid has no way to the encoders. Any depth above
+ * 8 goes out as 10 bits. */
+static u32 hevcdec_pixfmt(u32 chroma, u32 depth)
+{
+	switch (chroma)
+	{
+	case 2: return depth > 8 ? GF_PIXEL_YUV422_10 : GF_PIXEL_YUV422;
+	case 3: return depth > 8 ? GF_PIXEL_YUV444_10 : GF_PIXEL_YUV444;
+	default: return depth > 8 ? GF_PIXEL_YUV_10 : GF_PIXEL_YUV;
+	}
+}
 
 static GF_Err hevcdec_push_param_sets(GF_HEVCDecCtx *ctx, const GF_PropertyValue *dsi)
 {
@@ -40,6 +55,8 @@ static GF_Err hevcdec_push_param_sets(GF_HEVCDecCtx *ctx, const GF_PropertyValue
 	if (!cfg) return GF_NON_COMPLIANT_BITSTREAM;
 
 	ctx->nalu_size_length = cfg->nal_unit_size;
+	ctx->chroma = cfg->chromaFormat;
+	ctx->depth = cfg->luma_bit_depth;
 
 	for (i = 0; i < gf_list_count(cfg->param_array); i++)
 	{
@@ -93,7 +110,6 @@ static GF_Err hevcdec_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool i
 
 	gf_filter_pid_copy_properties(ctx->opid, ctx->ipid);
 	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_CODECID, &PROP_UINT(GF_CODECID_RAW));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_PIXFMT, &PROP_UINT(GF_PIXEL_YUV));
 
 	if (!ctx->decoder)
 	{
@@ -107,6 +123,10 @@ static GF_Err hevcdec_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool i
 		GF_Err e = hevcdec_push_param_sets(ctx, dsi);
 		if (e) return e;
 	}
+	/* what the configuration announces; the pictures correct it */
+	ctx->pixfmt = hevcdec_pixfmt(ctx->chroma, ctx->depth);
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_PIXFMT, &PROP_UINT(ctx->pixfmt));
+	ctx->colour_known = gf_filter_pid_get_property(pid, GF_PROP_PID_COLR_MX) ? GF_TRUE : GF_FALSE;
 
 	return GF_OK;
 }
@@ -127,48 +147,93 @@ static Bool hevcdec_process_event(GF_Filter *filter, const GF_FilterEvent *evt)
 	}
 }
 
+/* Copies a plane; above 8 bits the samples become 10 bits, whatever the stream has. */
+static u8 *hevcdec_put_plane(u8 *output, const de265_image *img, int c, u32 w, u32 h, Bool wide)
+{
+	s32 stride;
+	u32 x, y;
+	const u8 *plane = de265_get_image_plane(img, c, &stride);
+	int depth = de265_get_bits_per_pixel(img, c);
+
+	for (y = 0; y < h; y++, plane += stride)
+	{
+		if (!wide)
+		{
+			memcpy(output, plane, w);
+			output += w;
+			continue;
+		}
+		if (depth == 10)
+		{
+			memcpy(output, plane, w * 2);
+			output += w * 2;
+			continue;
+		}
+		for (x = 0; x < w; x++, output += 2)
+		{
+			u32 v = depth > 8 ? plane[2 * x] | (plane[2 * x + 1] << 8) : plane[x];
+			v = depth > 10 ? v >> (depth - 10) : v << (10 - depth);
+			output[0] = v & 0xFF;
+			output[1] = v >> 8;
+		}
+	}
+	return output;
+}
+
 static void hevcdec_send_frame(GF_HEVCDecCtx *ctx, const de265_image *img)
 {
 	GF_FilterPacket *dst_pck;
 	u8 *output;
-	u32 y, c;
+	u32 i;
 	u32 w = de265_get_image_width(img, 0);
 	u32 h = de265_get_image_height(img, 0);
-	u32 cw = de265_get_image_width(img, 1);
-	u32 ch = de265_get_image_height(img, 1);
-	u32 y_size = w * h;
-	u32 c_size = cw * ch;
-	u32 out_size = y_size + 2 * c_size;
-	s32 stride;
-	const u8 *plane;
+	u32 chroma = (u32)de265_get_chroma_format(img);
+	Bool wide = (de265_get_bits_per_pixel(img, 0) > 8 || (chroma && de265_get_bits_per_pixel(img, 1) > 8)) ? GF_TRUE : GF_FALSE;
+	u32 bytes = wide ? 2 : 1;
+	u32 cw = chroma ? (u32)de265_get_image_width(img, 1) : (w + 1) / 2;
+	u32 ch = chroma ? (u32)de265_get_image_height(img, 1) : (h + 1) / 2;
+	u32 pixfmt = hevcdec_pixfmt(chroma, wide ? 10 : 8);
+	u32 matrix = (u32)de265_get_image_matrix_coefficients(img);
+	Bool full_range = de265_get_image_full_range_flag(img) ? GF_TRUE : GF_FALSE;
 
-	if ((w != ctx->width) || (h != ctx->height))
+	if ((w != ctx->width) || (h != ctx->height) || (pixfmt != ctx->pixfmt))
 	{
 		ctx->width = w;
 		ctx->height = h;
+		ctx->pixfmt = pixfmt;
 		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_WIDTH, &PROP_UINT(w));
 		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_HEIGHT, &PROP_UINT(h));
-		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STRIDE, &PROP_UINT(w));
+		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STRIDE, &PROP_UINT(w * bytes));
+		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_PIXFMT, &PROP_UINT(pixfmt));
+		if (!ctx->colour_known)
+		{
+			/* 2 is "unspecified" */
+			if (matrix != 2)
+				gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_COLR_MX, &PROP_UINT(matrix));
+			gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_COLR_RANGE, &PROP_BOOL(full_range));
+		}
 	}
 
-	dst_pck = gf_filter_pck_new_alloc(ctx->opid, out_size, &output);
+	dst_pck = gf_filter_pck_new_alloc(ctx->opid, (w * h + 2 * cw * ch) * bytes, &output);
 	if (!dst_pck) return;
 
-	plane = de265_get_image_plane(img, 0, &stride);
-	for (y = 0; y < h; y++)
+	output = hevcdec_put_plane(output, img, 0, w, h, wide);
+	if (chroma)
 	{
-		memcpy(output + y * w, plane + y * stride, w);
+		output = hevcdec_put_plane(output, img, 1, cw, ch, wide);
+		hevcdec_put_plane(output, img, 2, cw, ch, wide);
 	}
-	output += y_size;
-
-	for (c = 1; c <= 2; c++)
+	else if (!wide)
 	{
-		plane = de265_get_image_plane(img, c, &stride);
-		for (y = 0; y < ch; y++)
+		memset(output, 128, 2 * cw * ch);
+	}
+	else
+	{
+		for (i = 0; i < 2 * cw * ch; i++, output += 2)
 		{
-			memcpy(output + y * cw, plane + y * stride, cw);
+			output[0] = 0;
+			output[1] = 2;
 		}
-		output += c_size;
 	}
 
 	gf_filter_pck_set_cts(dst_pck, (u64)de265_get_image_PTS(img));
