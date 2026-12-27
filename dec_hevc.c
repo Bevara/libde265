@@ -17,6 +17,8 @@
 #include <stdio.h>
 
 #include <libde265/de265.h>
+#include "de265_guard.h"
+#include "yuv_reduce.h"
 
 typedef struct
 {
@@ -28,15 +30,24 @@ typedef struct
 	u32 nalu_size_length;
 	u32 width, height;
 	u32 pixfmt, chroma, depth;
+	Bool native;	   /* no reduction to 8 bits, 4:2:0 */
 	Bool colour_known; /* the source declares its colours: they pass through */
 	Bool is_playing;
 } GF_HEVCDecCtx;
 
+/* On a pid whose pictures are taken as they are coded. Without it they leave on 8
+ * bits in 4:2:0, the only format that the video encoders take. */
+#define PID_NATIVE GF_4CC('N', 'A', 'T', 'V')
+/* the pictures of a HEIF file, that yuvrgb takes as they are */
+#define PID_GRID_COLS GF_4CC('H', 'G', 'C', 'O')
+
 /* Pixel format for a chroma format (0 grey, 1 4:2:0, 2 4:2:2, 3 4:4:4) and a depth.
  * Grey goes out as 4:2:0: a grey pid has no way to the encoders. Any depth above
  * 8 goes out as 10 bits. */
-static u32 hevcdec_pixfmt(u32 chroma, u32 depth)
+static u32 hevcdec_pixfmt(const GF_HEVCDecCtx *ctx, u32 chroma, u32 depth)
 {
+	if (!ctx->native)
+		return GF_PIXEL_YUV;
 	switch (chroma)
 	{
 	case 2: return depth > 8 ? GF_PIXEL_YUV422_10 : GF_PIXEL_YUV422;
@@ -64,7 +75,7 @@ static GF_Err hevcdec_push_param_sets(GF_HEVCDecCtx *ctx, const GF_PropertyValue
 		for (j = 0; j < gf_list_count(ar->nalus); j++)
 		{
 			GF_NALUFFParam *sl = (GF_NALUFFParam *)gf_list_get(ar->nalus, j);
-			err = de265_push_NAL(ctx->decoder, sl->data, sl->size, 0, NULL);
+			err = guard_push_NAL(ctx->decoder, sl->data, sl->size, 0);
 			if (!de265_isOK(err))
 			{
 				GF_LOG(GF_LOG_WARNING, GF_LOG_CODEC, ("[HEVCDec] Failed to push param set NAL: %s\n", de265_get_error_text(err)));
@@ -113,7 +124,7 @@ static GF_Err hevcdec_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool i
 
 	if (!ctx->decoder)
 	{
-		ctx->decoder = de265_new_decoder();
+		ctx->decoder = guard_new_decoder();
 		if (!ctx->decoder) return GF_OUT_OF_MEM;
 	}
 
@@ -124,7 +135,8 @@ static GF_Err hevcdec_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool i
 		if (e) return e;
 	}
 	/* what the configuration announces; the pictures correct it */
-	ctx->pixfmt = hevcdec_pixfmt(ctx->chroma, ctx->depth);
+	ctx->native = (gf_filter_pid_get_property(pid, PID_NATIVE) || gf_filter_pid_get_property(pid, PID_GRID_COLS)) ? GF_TRUE : GF_FALSE;
+	ctx->pixfmt = hevcdec_pixfmt(ctx, ctx->chroma, ctx->depth);
 	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_PIXFMT, &PROP_UINT(ctx->pixfmt));
 	ctx->colour_known = gf_filter_pid_get_property(pid, GF_PROP_PID_COLR_MX) ? GF_TRUE : GF_FALSE;
 
@@ -180,6 +192,31 @@ static u8 *hevcdec_put_plane(u8 *output, const de265_image *img, int c, u32 w, u
 	return output;
 }
 
+static void hevcdec_send_reduced(GF_HEVCDecCtx *ctx, const de265_image *img, u32 chroma)
+{
+	GF_FilterPacket *dst_pck;
+	YuvSource in;
+	u8 *output;
+	int c;
+	memset(&in, 0, sizeof(in));
+	in.width = (u32)de265_get_image_width(img, 0);
+	in.height = (u32)de265_get_image_height(img, 0);
+	in.chroma = (int)chroma;
+	for (c = 0; c < (chroma ? 3 : 1); c++)
+	{
+		int stride;
+		in.plane[c] = de265_get_image_plane(img, c, &stride);
+		in.stride[c] = (size_t)stride;
+		in.depth[c] = de265_get_bits_per_pixel(img, c);
+	}
+	dst_pck = gf_filter_pck_new_alloc(ctx->opid, (u32)yuv_reduced_size(in.width, in.height), &output);
+	if (!dst_pck) return;
+	yuv_reduce(&in, output);
+	gf_filter_pck_set_cts(dst_pck, (u64)de265_get_image_PTS(img));
+	gf_filter_pck_set_sap(dst_pck, GF_FILTER_SAP_1);
+	gf_filter_pck_send(dst_pck);
+}
+
 static void hevcdec_send_frame(GF_HEVCDecCtx *ctx, const de265_image *img)
 {
 	GF_FilterPacket *dst_pck;
@@ -189,10 +226,10 @@ static void hevcdec_send_frame(GF_HEVCDecCtx *ctx, const de265_image *img)
 	u32 h = de265_get_image_height(img, 0);
 	u32 chroma = (u32)de265_get_chroma_format(img);
 	Bool wide = (de265_get_bits_per_pixel(img, 0) > 8 || (chroma && de265_get_bits_per_pixel(img, 1) > 8)) ? GF_TRUE : GF_FALSE;
-	u32 bytes = wide ? 2 : 1;
+	u32 bytes = (wide && ctx->native) ? 2 : 1;
 	u32 cw = chroma ? (u32)de265_get_image_width(img, 1) : (w + 1) / 2;
 	u32 ch = chroma ? (u32)de265_get_image_height(img, 1) : (h + 1) / 2;
-	u32 pixfmt = hevcdec_pixfmt(chroma, wide ? 10 : 8);
+	u32 pixfmt = hevcdec_pixfmt(ctx, chroma, wide ? 10 : 8);
 	u32 matrix = (u32)de265_get_image_matrix_coefficients(img);
 	Bool full_range = de265_get_image_full_range_flag(img) ? GF_TRUE : GF_FALSE;
 
@@ -214,6 +251,11 @@ static void hevcdec_send_frame(GF_HEVCDecCtx *ctx, const de265_image *img)
 		}
 	}
 
+	if (!ctx->native)
+	{
+		hevcdec_send_reduced(ctx, img, chroma);
+		return;
+	}
 	dst_pck = gf_filter_pck_new_alloc(ctx->opid, (w * h + 2 * cw * ch) * bytes, &output);
 	if (!dst_pck) return;
 
@@ -265,11 +307,11 @@ static GF_Err hevcdec_process(GF_Filter *filter)
 	{
 		if (gf_filter_pid_is_eos(ctx->ipid))
 		{
-			de265_flush_data(ctx->decoder);
+			guard_flush_data(ctx->decoder);
 			more = 1;
 			while (more)
 			{
-				err = de265_decode(ctx->decoder, &more);
+				err = guard_decode(ctx->decoder, &more);
 				if (!de265_isOK(err)) break;
 				hevcdec_flush_pictures(ctx);
 			}
@@ -298,7 +340,7 @@ static GF_Err hevcdec_process(GF_Filter *filter)
 		pos += ctx->nalu_size_length;
 		if (pos + nal_len > size) break;
 
-		err = de265_push_NAL(ctx->decoder, data + pos, nal_len, (de265_PTS)cts, NULL);
+		err = guard_push_NAL(ctx->decoder, data + pos, nal_len, (de265_PTS)cts);
 		if (!de265_isOK(err))
 		{
 			GF_LOG(GF_LOG_WARNING, GF_LOG_CODEC, ("[HEVCDec] Failed to push NAL: %s\n", de265_get_error_text(err)));
@@ -311,7 +353,7 @@ static GF_Err hevcdec_process(GF_Filter *filter)
 	more = 1;
 	while (more)
 	{
-		err = de265_decode(ctx->decoder, &more);
+		err = guard_decode(ctx->decoder, &more);
 		if (err == DE265_ERROR_WAITING_FOR_INPUT_DATA)
 		{
 			more = 0;
@@ -351,6 +393,8 @@ GF_FilterRegister HEVCDecoderRegister = {
 	GF_FS_SET_DESCRIPTION("HEVC video decoder")
 		GF_FS_SET_HELP("This filter decodes HEVC video elementary streams using libde265.")
 			.private_size = sizeof(GF_HEVCDecCtx),
+	/* after a filter that knows more of the stream, as liblcevc */
+	.priority = 1,
 	SETCAPS(HEVCDecCaps),
 	.configure_pid = hevcdec_configure_pid,
 	.process = hevcdec_process,

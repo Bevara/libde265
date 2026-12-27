@@ -1,5 +1,19 @@
 # libde265
-This filter decodes hevc video streams using lib265.
+This filter decodes HEVC (H.265) video streams using [libde265](https://github.com/strukturag/libde265).
+
+## What it gives
+
+The pictures leave on 8 bits in 4:2:0, the only format that the video encoders take: deeper
+samples are rounded, the colours of 4:2:2 and 4:4:4 averaged. The filters that want them as
+they are coded, up to 10 bits, say so with the property `NATV` on the stream that they send
+(`vpcc` and `liblcevc`); the pictures of HEIF files leave that way too, for `yuvrgb`.
+
+## The library
+
+`lib/libde265.a` is libde265, unmodified, built with WebAssembly exceptions and on the
+module's own copy of the C++ library, so that what it throws on a damaged video stays
+inside the module, whatever the solver. `build_thirdparties.sh`, in the third-party
+libraries of the player, builds it.
 
 ## Requirements
 
@@ -39,7 +53,7 @@ emcmake cmake .
 emmake make
 ```
 
-Once built, you can use and distribute vorbis_1.wasm with your universal tags.
+Once built, you can use and distribute libde265_1.wasm with your universal tags.
 
 ## Documentation
 
